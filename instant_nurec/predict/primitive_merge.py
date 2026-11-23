@@ -397,6 +397,11 @@ class KelvinPrimitiveMerge:
         if len(all_primitives) == 1:
             return all_primitives[0]
 
+        # Align colors. All layers will then render consistently under the reference ISP.
+        merged_affine_matrix, y_inv_matrices = self._merge_affine_matrices([p.affine_matrix for p in all_primitives])
+        for primitive, y_inv_matrix in zip(all_primitives, y_inv_matrices):
+            primitive.color_transform(y_inv_matrix)
+
         batch_camera_frustums = build_world_camera_frustums(batch, batch_rig_transforms)
 
         all_static_layers: list[KelvinStaticLayer] = []
@@ -411,11 +416,6 @@ class KelvinPrimitiveMerge:
             assert len(primitive.dynamic_layers) == 1, "Dynamic layer association is not supported for now."
             dynamic_layer = primitive.dynamic_layers[0]
             all_dynamic_layers.append(dynamic_layer)
-
-        # Compute the best affine matrix
-        merged_affine_matrix, y_inv_matrices = self._merge_affine_matrices([p.affine_matrix for p in all_primitives])
-        for b_idx, y_inv_matrix in enumerate(y_inv_matrices):
-            all_primitives[b_idx].color_transform(y_inv_matrix)
 
         merged_sky_cubemap, merged_sky_cubemap_mask = self._merge_sky_cubemaps(
             all_primitives, batch, batch_rig_transforms

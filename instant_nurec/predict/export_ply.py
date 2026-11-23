@@ -66,7 +66,9 @@ class PLYExportGaussians:
             scales=scales,
             densities=densities,
             features_albedo=RGB2SH(rgb),
-            color=rgb,
+            # ISP alignment can move RGB outside [0, 1]. Preserve those values
+            # in the SH coefficients; only the viewer's display color is clipped.
+            color=rgb.clamp(0, 1),
             normals=self.normals.float() if self.normals is not None else None,
             custom_attributes=custom_attributes,
         )
