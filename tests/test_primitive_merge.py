@@ -13,14 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Branch-coverage tests for KelvinPrimitiveMerge._maybe_voxelize_static_layer.
-
-The full ``merge_primitives_and_batch`` flow needs a fully-populated batch
-+ rig trajectories which is exercised end-to-end by integration runs and
-is out of scope for the unit tests; what's testable here is the
-voxelization hook itself, which is the only behavior added by this
-commit.
-"""
+"""Regression tests for merge color alignment, sky blending and voxelization."""
 
 import logging
 
@@ -112,6 +105,54 @@ def test_merge_sky_cubemaps_averages_fallbacks_without_masks(caplog) -> None:
     torch.testing.assert_close(cubemap, torch.full_like(cubemap, 0.5))
     torch.testing.assert_close(mask, torch.zeros_like(mask))
     assert sum("has no sky cubemap mask" in record.message for record in caplog.records) == 2
+
+
+@pytest.mark.parametrize("n_cameras", [1, 2])
+def test_merge_compensates_retained_static_rgb_before_using_reference_isp(monkeypatch, n_cameras):
+    """Merged RGB under chunk0 ISP must match each source's own ISP."""
+    first = _make_primitive(torch.tensor([[0., 0., 1.], [1., 0., 1.]]))
+    second = _make_primitive(torch.tensor([[2., 0., 1.], [3., 0., 1.]]))
+    first.static_layer.rgb[:] = torch.tensor([[.1, .2, .3], [.4, .5, .6]])
+    second.static_layer.rgb[:] = torch.tensor([[.6, .3, .2], [.2, .4, .7]])
+    first.dynamic_layers[0].rgb.fill_(.15)
+    second.dynamic_layers[0].rgb.fill_(.35)
+    first.sky_cubemap.fill_(.2)
+    second.sky_cubemap.fill_(.4)
+    for primitive in [first, second]:
+        primitive.sky_cubemap_mask = torch.ones(6, 4, 4, 1)
+    reference = torch.tensor([[1.1, .02, 0., .01], [.01, .95, .01, -.02], [0., .01, 1.03, .015]])
+    first.affine_matrix = torch.stack([reference * (1 + .1 * i) for i in range(n_cameras)])
+    transform = torch.tensor([[1.15, .04, -.02, -.015], [.03, .9, .02, .02], [-.01, .04, 1.05, .01]])
+    second.affine_matrix = torch.cat([
+        first.affine_matrix[:, :, :3] @ transform[:, :3],
+        (first.affine_matrix[:, :, :3] @ transform[:, 3] + first.affine_matrix[:, :, 3])[..., None],
+    ], dim=-1)
+    source_isps = [p.affine_matrix.clone() for p in [first, second]]
+    source_rgb = [p.static_layer.rgb.clone() for p in [first, second]]
+    source_positions = [p.static_layer.positions.clone() for p in [first, second]]
+    dynamic_rgb = [p.dynamic_layers[0].rgb.clone() for p in [first, second]]
+    sky_rgb = [p.sky_cubemap.clone() for p in [first, second]]
+    masks = [torch.tensor([True, False]), torch.tensor([False, True])]
+    # Isolate color alignment from camera coverage, while exercising the real
+    # merge path including boolean masking, concatenation and sky composition.
+    monkeypatch.setattr("instant_nurec.predict.primitive_merge.build_world_camera_frustums", lambda *a, **k: [])
+    monkeypatch.setattr("instant_nurec.predict.primitive_merge.compute_frustum_ownership_mask",
+                        lambda index, *a, **k: masks[index])
+    merged = KelvinPrimitiveMerge(PrimitiveMergeConfig()).merge_processed_primitives([first, second], [], None)
+    torch.testing.assert_close(merged.affine_matrix, source_isps[0])
+    torch.testing.assert_close(merged.static_layer.positions,
+                               torch.cat([p[mask] for p, mask in zip(source_positions, masks)]))
+    expected_rgb = torch.cat([source_rgb[0][masks[0]], source_rgb[1][masks[1]] @ transform[:, :3].T + transform[:, 3]])
+    torch.testing.assert_close(merged.static_layer.rgb, expected_rgb)
+    for camera in range(n_cameras):
+        actual = merged.static_layer.rgb @ source_isps[0][camera, :, :3].T + source_isps[0][camera, :, 3]
+        expected = torch.cat([rgb[mask] @ isp[camera, :, :3].T + isp[camera, :, 3]
+                              for rgb, mask, isp in zip(source_rgb, masks, source_isps)])
+        torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(merged.dynamic_layers[0].rgb,
+                               torch.cat([dynamic_rgb[0], dynamic_rgb[1] @ transform[:, :3].T + transform[:, 3]]))
+    torch.testing.assert_close(merged.sky_cubemap,
+                               (sky_rgb[0] + sky_rgb[1] @ transform[:, :3].T + transform[:, 3]) / 2)
 
 
 class TestMaybeVoxelizeStaticLayer:

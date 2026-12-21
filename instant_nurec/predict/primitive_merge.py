@@ -18,23 +18,28 @@ from __future__ import annotations
 import logging
 import math
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import cast
 
 import torch  # type: ignore
 
-from ncore.data import ConcreteCameraModelParametersUnion  # type: ignore
-from ncore.sensors import CameraModel  # type: ignore
+from ncore.data import ConcreteCameraModelParametersUnion, ShutterType  # type: ignore
+from ncore.sensors import BivariateWindshieldModel, CameraModel, OpenCVPinholeCameraModel  # type: ignore
 from instant_nurec.config_schema.predict import PrimitiveMergeConfig
 from instant_nurec.primitives.kelvin_primitive import KelvinDynamicLayer, KelvinInstantNuRecPrimitive, KelvinStaticLayer
 from instant_nurec.utils.trajectory import merge_rig_trajectories, transform_rig_trajectories
 from instant_nurec.utils.batch import CameraFreePoseViewGeometry, DataAndRenderingBatch, DataBatch, InstantNuRecDataBatch, RenderingBatch
-from instant_nurec.utils.geometry import se3_matrix_inverse, tquat_to_se3_matrix
+from instant_nurec.utils.geometry import se3_matrix_inverse, so3_matrix_to_quat, tquat_to_se3_matrix
 from instant_nurec.utils.misc import list_of_dicts_to_singleton_dict, unpack_optional
+from instant_nurec.utils.se3 import quat_xyzw_slerp, quat_xyzw_to_rotmat
+from instant_nurec.utils.sensors.kernel_types import BivariateWindshieldDistortion
+from instant_nurec.utils.sensors.ray_gen import _ncore_external_distortion_to_distortion
 from instant_nurec.utils.types import RigTrajectories
 
 
 logger = logging.getLogger(__name__)
+_FRUSTUM_PROJECTION_BATCH_SIZE = 131_072
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -46,30 +51,84 @@ class CameraFrustum:
     camera_model: CameraModel
     poses_T_startend: torch.Tensor
 
+    @cached_property
+    def _projection_components(self) -> tuple[CameraModel, BivariateWindshieldDistortion | None]:
+        model = self.camera_model
+        if not isinstance(model.external_distortion, BivariateWindshieldModel):
+            return model, None
+        # Apply reconstruction's windshield transform once, before NCore lens projection.
+        windshield = _ncore_external_distortion_to_distortion(model, model.device, model.dtype)
+        assert isinstance(windshield, BivariateWindshieldDistortion)
+        lens = CameraModel.from_parameters(
+            replace(model.get_parameters(), external_distortion_parameters=None),
+            device=model.device, dtype=model.dtype,
+        )
+        return lens, windshield
+
+    @cached_property
+    def _use_exact_projection(self) -> bool:
+        if not isinstance(self.camera_model, OpenCVPinholeCameraModel):
+            return True
+        # Only undistorted pinhole models have rectangular ray bounds.
+        return self.camera_model.external_distortion is not None or any(
+            bool(torch.any(getattr(self.camera_model, name) != 0))
+            for name in ("radial_coeffs", "tangential_coeffs", "thin_prism_coeffs")
+        )
+
+    @cached_property
+    def _resolution(self) -> tuple[int, int]:
+        width, height = self.camera_model.resolution.tolist()
+        return width, height
+
+    @cached_property
+    def _world_to_camera(self) -> torch.Tensor:
+        """Approximate rolling-shutter coverage with one pose at mid-exposure."""
+        start, end = self.poses_T_startend
+        if self.camera_model.shutter_type == ShutterType.GLOBAL or torch.equal(start, end):
+            return se3_matrix_inverse(end)
+        q0, q1 = so3_matrix_to_quat(self.poses_T_startend[:, :3, :3], unbatch=False)
+        mid = end.clone()
+        mid[:3, :3] = quat_xyzw_to_rotmat(quat_xyzw_slerp(q0, q1, q0.new_tensor(.5)))
+        mid[:3, 3] = self.poses_T_startend[:, :3, 3].mean(dim=0)
+        return se3_matrix_inverse(mid)
+
+    def _in_frustum_exact(self, local_positions: torch.Tensor) -> torch.Tensor:
+        """Project Gaussian centers in bounded batches."""
+        keep = torch.zeros(len(local_positions), dtype=torch.bool, device=local_positions.device)
+        safe_ray = local_positions.new_tensor([0., 0., 1.])
+        lens, windshield = self._projection_components
+        for start in range(0, len(local_positions), _FRUSTUM_PROJECTION_BATCH_SIZE):
+            rays = local_positions[start:start + _FRUSTUM_PROJECTION_BATCH_SIZE]
+            valid = torch.isfinite(rays).all(dim=-1) & (rays != 0).any(dim=-1)
+            rays = torch.where(valid[:, None], rays, safe_ray)
+            if windshield is not None:
+                rays = windshield.distort_camera_rays(rays)
+            projection = lens.camera_rays_to_image_points(rays)
+            keep[start:start + len(rays)] = valid & projection.valid_flag
+        return keep
+
     def in_frustum(self, positions: torch.Tensor) -> torch.Tensor:
-        """
-        Approximated check if the given positions are within the camera frustum.
-        """
-        w, h = self.camera_model.resolution.tolist()
-        T_world_sensor = se3_matrix_inverse(self.poses_T_startend[1], unbatch=True)
+        """Check coverage using the camera calibration."""
+        T_world_sensor = self._world_to_camera
         local_positions = positions @ T_world_sensor[:3, :3].T + T_world_sensor[:3, 3]
+        if self._use_exact_projection:
+            return self._in_frustum_exact(local_positions)
+        w, h = self._resolution
         local_positions /= local_positions[:, 2:].abs()
 
-        local_rays = self.camera_model.pixels_to_camera_rays(
-            torch.tensor([[0, 0], [w, h]], dtype=torch.int32, device=self.camera_model.device),
-        )
-        local_rays /= local_rays[:, 2:]
+        model = cast(OpenCVPinholeCameraModel, self.camera_model)
+        corners = torch.tensor([[0., 0.], [w, h]], dtype=model.dtype, device=model.device)
+        # Avoid unit-ray normalization rounding at image edges.
+        ray_bounds = (corners - model.principal_point) / model.focal_length
 
         return (
             (local_positions[:, 2] > 0)
-            & torch.all(local_positions[:, :2] >= local_rays[0, :2], dim=1)
-            & torch.all(local_positions[:, :2] <= local_rays[1, :2], dim=1)
+            & torch.all(local_positions[:, :2] >= ray_bounds[0], dim=1)
+            & torch.all(local_positions[:, :2] < ray_bounds[1], dim=1)
         )
 
     def distance_to_center(self, positions: torch.Tensor) -> torch.Tensor:
-        """
-        Compute the distance to the camera for the given positions.
-        """
+        """Rank chunks by distance to the end-pose camera center."""
         camera_center = self.poses_T_startend[1][:3, 3]
         return torch.norm(positions - camera_center, dim=1)
 
@@ -119,7 +178,7 @@ def build_world_camera_frustums(
             )
             camera_frustums.append(
                 CameraFrustum(
-                    camera_model=CameraModel.from_parameters(camera_model_parameters),
+                    camera_model=CameraModel.from_parameters(camera_model_parameters, device=global_T_sensor.device),
                     poses_T_startend=global_T_sensor,
                 )
             )
@@ -397,6 +456,11 @@ class KelvinPrimitiveMerge:
         if len(all_primitives) == 1:
             return all_primitives[0]
 
+        # Align colors. All layers will then render consistently under the reference ISP.
+        merged_affine_matrix, y_inv_matrices = self._merge_affine_matrices([p.affine_matrix for p in all_primitives])
+        for primitive, y_inv_matrix in zip(all_primitives, y_inv_matrices):
+            primitive.color_transform(y_inv_matrix)
+
         batch_camera_frustums = build_world_camera_frustums(batch, batch_rig_transforms)
 
         all_static_layers: list[KelvinStaticLayer] = []
@@ -411,11 +475,6 @@ class KelvinPrimitiveMerge:
             assert len(primitive.dynamic_layers) == 1, "Dynamic layer association is not supported for now."
             dynamic_layer = primitive.dynamic_layers[0]
             all_dynamic_layers.append(dynamic_layer)
-
-        # Compute the best affine matrix
-        merged_affine_matrix, y_inv_matrices = self._merge_affine_matrices([p.affine_matrix for p in all_primitives])
-        for b_idx, y_inv_matrix in enumerate(y_inv_matrices):
-            all_primitives[b_idx].color_transform(y_inv_matrix)
 
         merged_sky_cubemap, merged_sky_cubemap_mask = self._merge_sky_cubemaps(
             all_primitives, batch, batch_rig_transforms
